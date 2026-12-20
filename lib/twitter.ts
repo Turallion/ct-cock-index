@@ -3,12 +3,6 @@ import type { AnalyzedTweetInput, ProfileSignals } from "@/lib/types";
 const TWITTER_API_BASE = "https://api.twitterapi.io/twitter";
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
-type TwitterApiErrorPayload = {
-  message?: string;
-  error?: string;
-  detail?: string;
-};
-
 type UserInfoResponse = {
   data?: {
     id?: string;
@@ -124,14 +118,20 @@ type TimelineResponse = {
   message?: string;
 };
 
-function getApiKey() {
-  const apiKey = process.env.TWITTER_API_KEY;
-
-  if (!apiKey) {
-    throw new Error("Missing TWITTER_API_KEY environment variable.");
+function twitterConfig() {
+  const origin = process.env.TWITTER_COMPAT_ORIGIN?.trim();
+  const key = process.env.TWITTER_COMPAT_KEY?.trim();
+  if (origin || key) {
+    if (!origin || !key) throw new Error("Configure both TWITTER_COMPAT_ORIGIN and TWITTER_COMPAT_KEY.");
+    if (!/^https:\/\/[a-z0-9.-]+(:\d+)?\/?$/i.test(origin)) {
+      throw new Error("TWITTER_COMPAT_ORIGIN must be an HTTPS origin.");
+    }
+    return { base: new URL(origin).origin + "/twitter", apiKey: key };
   }
 
-  return apiKey;
+  const apiKey = process.env.TWITTER_API_KEY;
+  if (!apiKey) throw new Error("Missing TWITTER_API_KEY environment variable.");
+  return { base: TWITTER_API_BASE, apiKey };
 }
 
 function sleep(ms: number) {
@@ -139,8 +139,8 @@ function sleep(ms: number) {
 }
 
 async function callTwitterApi<T>(path: string, query: Record<string, string>) {
-  const apiKey = getApiKey();
-  const url = new URL(`${TWITTER_API_BASE}${path}`);
+  const { base, apiKey } = twitterConfig();
+  const url = new URL(`${base}${path}`);
 
   Object.entries(query).forEach(([key, value]) => {
     url.searchParams.set(key, value);
@@ -151,31 +151,17 @@ async function callTwitterApi<T>(path: string, query: Record<string, string>) {
       "X-API-Key": apiKey,
     },
     cache: "no-store",
+    redirect: "error",
   });
 
-  if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`;
-
-    try {
-      const rawBody = await response.text();
-
-      if (rawBody.trim()) {
-        try {
-          const payload = JSON.parse(rawBody) as TwitterApiErrorPayload;
-
-          detail = payload.detail ?? payload.message ?? payload.error ?? rawBody;
-        } catch {
-          detail = rawBody;
-        }
-      }
-    } catch {
-      // Fall back to the HTTP status if the upstream body cannot be read.
-    }
-
-    throw new Error(`twitterapi.io request failed: ${detail}`);
+  if (response.status === 410) {
+    throw new Error("X data endpoint retired (410). Configure a compatible endpoint and key.");
   }
+  if (!response.ok) throw new Error(`X data request failed (HTTP ${response.status}).`);
 
-  return (await response.json()) as T;
+  const payload = await response.json();
+  if (payload?.status === "error") throw new Error("X data provider returned an error.");
+  return payload as T;
 }
 
 async function getUserIdByUsername(username: string) {
